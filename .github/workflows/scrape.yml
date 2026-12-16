@@ -1,0 +1,41 @@
+name: Scrape TopCinema to Supabase
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_page:
+        description: "Starting page number"
+        required: true
+        default: "1"
+        type: string
+      max_pages:
+        description: "Maximum pages to process in this run"
+        required: true
+        default: "2"
+        type: string
+  schedule:
+    - cron: "0 */6 * * *"
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run scraper
+        env:
+          SUPABASE_PROJECT_ID: ${{ secrets.SUPABASE_PROJECT_ID }}
+          SUPABASE_API_KEY: ${{ secrets.SUPABASE_API_KEY }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          START_PAGE: ${{ inputs.start_page || '1' }}
+          MAX_PAGES: ${{ inputs.max_pages || '5' }}
+        run: python scraper.py
