@@ -7,6 +7,8 @@ from typing import Any
 from urllib.parse import urlencode
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # ======================================= #
 # ======= Config & Environment ========== #
@@ -20,7 +22,8 @@ TMDB_BASE_URL = "https://api.themoviedb.org/3"
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/"
 
 START_PAGE = max(1, int(os.environ.get("START_PAGE", "1")))
-MAX_PAGES = max(1, int(os.environ.get("MAX_PAGES", "500")))
+MAX_PAGES = max(1, int(os.environ.get("MAX_PAGES", "25")))
+REQUEST_DELAY = max(0.0, float(os.environ.get("REQUEST_DELAY", "0.05")))
 
 ARABIC_DIGIT_MAP = str.maketrans({
     "٠": "0",
@@ -65,6 +68,30 @@ ARABIC_SEASONS: dict[str, int] = {
 HTTP_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
 }
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def build_session() -> requests.Session:
+    session = requests.Session()
+    session.headers.update(HTTP_HEADERS)
+    retry = Retry(
+        total=3,
+        backoff_factor=0.5,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=("GET", "POST"),
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+SESSION = build_session()
+TMDB_CACHE: dict[tuple[str, str, str | None, int | None], dict[str, Any] | None] = {}
 
 
 # ======================================= #
@@ -209,11 +236,11 @@ def series_title(text: str) -> dict[str, Any]:
     }
 
 
-def fetch_url(url: str, timeout: int = 20) -> str | None:
+def fetch_url(url: str, timeout: int = 15) -> str | None:
     if not url or not re.match(r"^https?://", url.strip(), re.IGNORECASE):
         return None
     try:
-        resp = requests.get(url.strip(), headers=HTTP_HEADERS, timeout=timeout, allow_redirects=True)
+        resp = SESSION.get(url.strip(), timeout=timeout, allow_redirects=True)
         if resp.status_code < 200 or resp.status_code >= 400 or not resp.text.strip():
             return None
         return resp.text
@@ -260,14 +287,14 @@ def extract_download_links(base_link: str) -> dict[str, str | None]:
 
 def tmdb_media_request(url: str) -> dict[str, Any] | None:
     try:
-        resp = requests.get(url, headers=HTTP_HEADERS, timeout=15)
+        resp = SESSION.get(url, timeout=12)
         if resp.status_code != 200:
-            print(f"[TMDB HTTP {resp.status_code}] {url} => {resp.text[:200]}")
+            log(f"[TMDB HTTP {resp.status_code}] {url} => {resp.text[:200]}")
             return None
         data = json.loads(resp.text)
         return data if isinstance(data, dict) else None
     except Exception as exc:
-        print(f"[TMDB ERROR] {url} => {exc}")
+        log(f"[TMDB ERROR] {url} => {exc}")
         return None
 
 
@@ -387,6 +414,10 @@ def get_media_full_data(
     if not clean_q:
         return None
 
+    cache_key = (m_type, normalize_key_part(clean_q), year, season_number if m_type == "tv" else None)
+    if cache_key in TMDB_CACHE:
+        return TMDB_CACHE[cache_key]
+
     is_tv = m_type == "tv"
     search_path = "/search/tv" if is_tv else "/search/movie"
     details_path = "/tv/" if is_tv else "/movie/"
@@ -409,6 +440,7 @@ def get_media_full_data(
         search_result = _search(include_year=False)
 
     if not search_result or not search_result.get("results"):
+        TMDB_CACHE[cache_key] = None
         return None
 
     media_id = int(search_result["results"][0]["id"])
@@ -421,6 +453,7 @@ def get_media_full_data(
     details_url = f"{TMDB_BASE_URL}{details_path}{media_id}?{urlencode(details_params)}"
     details = tmdb_media_request(details_url)
     if not details:
+        TMDB_CACHE[cache_key] = None
         return None
 
     ar_translation: dict[str, Any] = {}
@@ -468,7 +501,7 @@ def get_media_full_data(
         for actor in (details.get("credits", {}).get("cast") or [])[:10]
     ]
 
-    return {
+    result = {
         "id": details.get("id"),
         "type": m_type,
         "imdb_id": details.get("external_ids", {}).get("imdb_id"),
@@ -510,6 +543,8 @@ def get_media_full_data(
         "cast": cast_list,
         "raw": details,
     }
+    TMDB_CACHE[cache_key] = result
+    return result
 
 
 # ======================================= #
@@ -532,12 +567,12 @@ def supabase_request(
         headers["Prefer"] = prefer
 
     try:
-        resp = requests.request(
+        resp = SESSION.request(
             method=method.upper(),
             url=url,
             headers=headers,
             json=payload if payload is not None else None,
-            timeout=20,
+            timeout=15,
         )
         code = resp.status_code
         raw_text = resp.text or ""
@@ -572,7 +607,7 @@ def is_duplicate_movie(payload: dict[str, Any]) -> bool:
     target_year = str(payload.get("scraped_year") or "")
     target_rate = normalize_key_part(payload.get("rate"))
 
-    res = supabase_request("GET", "/movies?select=id,scraped_title,scraped_year,rate&limit=1000")
+    res = supabase_request("GET", "/movies?select=id,scraped_title,scraped_year,rate&limit=2000")
     if res["ok"] and res["data"]:
         for row in res["data"]:
             if (
@@ -610,7 +645,7 @@ def get_or_create_series_id(payload: dict[str, Any]) -> int | None:
     target_year = normalize_key_part(payload.get("release_year"))
     target_rate = normalize_key_part(payload.get("rate"))
 
-    res = supabase_request("GET", "/series?select=id,parsed_title,release_year,rate&limit=1000")
+    res = supabase_request("GET", "/series?select=id,parsed_title,release_year,rate&limit=2000")
     if res["ok"] and res["data"]:
         for row in res["data"]:
             if (
@@ -630,7 +665,7 @@ def get_or_create_series_id(payload: dict[str, Any]) -> int | None:
             if retry["ok"] and retry["data"]:
                 return int(retry["data"][0]["id"])
 
-        retry_all = supabase_request("GET", "/series?select=id,parsed_title,release_year,rate&limit=1000")
+        retry_all = supabase_request("GET", "/series?select=id,parsed_title,release_year,rate&limit=2000")
         if retry_all["ok"] and retry_all["data"]:
             for row in retry_all["data"]:
                 if (
@@ -640,7 +675,7 @@ def get_or_create_series_id(payload: dict[str, Any]) -> int | None:
                 ):
                     return int(row["id"])
 
-    print(f"Series insert error ({ins['code']}): {ins['raw']}")
+    log(f"Series insert error ({ins['code']}): {ins['raw']}")
     return None
 
 
@@ -674,18 +709,21 @@ def run_scraper(start_page: int = START_PAGE, max_pages: int = MAX_PAGES) -> Non
     page_num = start_page
     pages_processed = 0
 
+    log(f"Starting scraper at page={start_page}, max_pages={max_pages}")
+
     while pages_processed < max_pages:
+        page_start = time.time()
         page_url = f"https://topcineema.com/recenT/page/{page_num}/"
-        print(f"\n=== Processing Page {page_num}: {page_url} ===")
+        log(f"\n=== Processing Page {page_num}: {page_url} ===")
 
         page_html = fetch_url(page_url)
         if not page_html:
-            print(f"No more pages or failed to fetch page {page_num}. Stopping.")
+            log(f"No more pages or failed to fetch page {page_num}. Stopping.")
             break
 
         boxes = page_html.split('<div class="Small--Box">')[1:]
         if not boxes:
-            print(f"No boxes found on page {page_num}. Reached end of pages. Stopping.")
+            log(f"No boxes found on page {page_num}. Reached end of pages. Stopping.")
             break
 
         for box in boxes:
@@ -789,7 +827,7 @@ def run_scraper(start_page: int = START_PAGE, max_pages: int = MAX_PAGES) -> Non
                     }
 
                     ep_status = insert_episode_if_not_exists(episode_payload)
-                    print(f"[SERIES #{series_id} | S{season_num}E{episode_num}] {parsed_title} => {ep_status}")
+                    log(f"[SERIES #{series_id} | S{season_num}E{episode_num}] {parsed_title} => {ep_status}")
 
             else:
                 movie_html = fetch_url(link)
@@ -857,10 +895,13 @@ def run_scraper(start_page: int = START_PAGE, max_pages: int = MAX_PAGES) -> Non
                 }
 
                 movie_status = insert_movie_if_not_duplicate(movie_payload)
-                print(f"[MOVIE] {scraped_title} => {movie_status}")
+                log(f"[MOVIE] {scraped_title} => {movie_status}")
 
-            time.sleep(0.2)
+            if REQUEST_DELAY > 0:
+                time.sleep(REQUEST_DELAY)
 
+        elapsed = time.time() - page_start
+        log(f"Finished Page {page_num} in {elapsed:.1f}s.")
         page_num += 1
         pages_processed += 1
 
