@@ -700,6 +700,143 @@ def insert_episode_if_not_exists(payload: dict[str, Any]) -> str:
 
     return f"error_{ins['code']}: {ins['raw']}"
 
+TELEGRAM_BOT_TOKEN = "9191571038:AAECfN7AMoTYgW_SrP4-QwiNiDxYmPNjE6k"
+WEBAPP_BASE_URL = "https://popcorn-telegram-bot.vercel.app".strip().rstrip("/")
+
+
+def normalize_media_key_py(title: str | None, year: Any = None) -> str:
+    base = re.sub(r"\s+", " ", str(title or "").strip()).lower()
+    yr = str(year or "").strip()[:4]
+    return f"{base}|{yr}" if yr else base
+
+
+def send_telegram_episode_alert(
+    chat_id: int,
+    series_title_txt: str,
+    season_num: int,
+    episode_num: int,
+    episode_id: int | None = None,
+    series_id: int | None = None,
+    cover_url: str | None = None,
+) -> bool:
+    if not TELEGRAM_BOT_TOKEN:
+        return False
+
+    ep_code = f"S{season_num:02d}E{episode_num:02d}"
+    safe_title = html.escape(series_title_txt or "مسلسل")
+    text = (
+        f"🔔 <b>حلقة جديدة متاحة الآن!</b>\n\n"
+        f"📺 المسلسل: <b>{safe_title}</b>\n"
+        f"🎬 الموسم <b>{season_num}</b> — الحلقة <b>{episode_num}</b> (<code>{ep_code}</code>)"
+    )
+
+    inline_rows = []
+    if WEBAPP_BASE_URL and episode_id:
+        inline_rows.append([
+            {
+                "text": "▶️ مشاهدة الحلقة الآن",
+                "web_app": {"url": f"{WEBAPP_BASE_URL}/watch.html?type=episode&id={episode_id}"},
+            }
+        ])
+    elif WEBAPP_BASE_URL and series_id:
+        inline_rows.append([
+            {
+                "text": "📺 فتح صفحة المسلسل",
+                "web_app": {"url": f"{WEBAPP_BASE_URL}/watch.html?type=series&id={series_id}"},
+            }
+        ])
+
+    payload: dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if inline_rows:
+        payload["reply_markup"] = {"inline_keyboard": inline_rows}
+
+    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    try:
+        resp = SESSION.post(api_url, json=payload, timeout=12)
+        return resp.status_code == 200 and bool(resp.json().get("ok"))
+    except Exception as exc:
+        log(f"[NOTIFY ERROR] chat_id={chat_id} => {exc}")
+        return False
+
+
+def notify_series_subscribers(
+    series_row: dict[str, Any],
+    series_id: int,
+    season_num: int,
+    episode_num: int,
+    episode_id: int | None = None,
+) -> None:
+    if not TELEGRAM_BOT_TOKEN:
+        return
+
+    title_candidates = [
+        series_row.get("title_en"),
+        series_row.get("parsed_title"),
+        series_row.get("title_ar"),
+    ]
+    display_title = next((str(t).strip() for t in title_candidates if t and str(t).strip()), "مسلسل")
+
+    keys_to_match = {
+        normalize_media_key_py(series_row.get("title_en"), series_row.get("release_year")),
+        normalize_media_key_py(series_row.get("parsed_title"), series_row.get("release_year")),
+        normalize_media_key_py(series_row.get("title_en"), None),
+        normalize_media_key_py(series_row.get("parsed_title"), None),
+    }
+    keys_to_match = {k for k in keys_to_match if k and k != "|"}
+
+    subs_res = supabase_request("GET", "/bot_subscriptions?select=id,chat_id,media_type,media_key,title_en&media_type=eq.series")
+    if not subs_res["ok"] or not subs_res["data"]:
+        return
+
+    seen_chats: set[int] = set()
+    for sub in subs_res["data"]:
+        sub_key = normalize_key_part(sub.get("media_key"))
+        sub_title_key = normalize_media_key_py(sub.get("title_en"), None)
+        if sub_key not in keys_to_match and sub_title_key not in keys_to_match:
+            continue
+
+        chat_id = clean_int(sub.get("chat_id"))
+        if not chat_id or chat_id in seen_chats:
+            continue
+        seen_chats.add(chat_id)
+
+        # التحقق هل تم إرسال إشعار هذه الحلقة لهذا المستخدم مسبقاً
+        already = supabase_request(
+            "GET",
+            f"/episode_notifications_sent?select=id&series_id=eq.{series_id}"
+            f"&season_number=eq.{season_num}&episode_number=eq.{episode_num}&chat_id=eq.{chat_id}&limit=1",
+        )
+        if already["ok"] and already["data"]:
+            continue
+
+        sent = send_telegram_episode_alert(
+            chat_id=chat_id,
+            series_title_txt=display_title,
+            season_num=season_num,
+            episode_num=episode_num,
+            episode_id=episode_id,
+            series_id=series_id,
+            cover_url=series_row.get("cover_url") or series_row.get("mdb_cover_url"),
+        )
+        if sent:
+            supabase_request(
+                "POST",
+                "/episode_notifications_sent",
+                payload={
+                    "series_id": series_id,
+                    "season_number": season_num,
+                    "episode_number": episode_num,
+                    "chat_id": chat_id,
+                },
+                prefer="return=minimal",
+            )
+            log(f"[NOTIFIED] chat_id={chat_id} for {display_title} S{season_num}E{episode_num}")
+
 
 # ======================================= #
 # =========== Pagination Loop =========== #
@@ -826,8 +963,46 @@ def run_scraper(start_page: int = START_PAGE, max_pages: int = MAX_PAGES) -> Non
                         "still_url": (matched_ep or {}).get("still"),
                     }
 
-                    ep_status = insert_episode_if_not_exists(episode_payload)
+                    check_ep = supabase_request(
+                        "GET",
+                        f"/episodes?select=id&series_id=eq.{series_id}"
+                        f"&season_number=eq.{season_num}&episode_number=eq.{episode_num}&limit=1",
+                    )
+
+                    if check_ep["ok"] and check_ep["data"]:
+                        ep_status = "skipped_duplicate_episode"
+                        created_ep_id = None
+                    else:
+                        ep_ins = supabase_request(
+                            "POST",
+                            "/episodes",
+                            payload=episode_payload,
+                            prefer="return=representation",
+                        )
+                        if ep_ins["ok"]:
+                            ep_status = "inserted"
+                            created_ep_id = (
+                                clean_int(ep_ins["data"][0].get("id"))
+                                if ep_ins.get("data")
+                                else None
+                            )
+                        elif "23505" in str(ep_ins["raw"]):
+                            ep_status = "skipped_unique_constraint"
+                            created_ep_id = None
+                        else:
+                            ep_status = f"error_{ep_ins['code']}: {ep_ins['raw']}"
+                            created_ep_id = None
+
                     log(f"[SERIES #{series_id} | S{season_num}E{episode_num}] {parsed_title} => {ep_status}")
+
+                    if ep_status == "inserted":
+                        notify_series_subscribers(
+                            series_row=series_payload,
+                            series_id=series_id,
+                            season_num=season_num,
+                            episode_num=episode_num,
+                            episode_id=created_ep_id,
+                        )
 
             else:
                 movie_html = fetch_url(link)
@@ -904,7 +1079,6 @@ def run_scraper(start_page: int = START_PAGE, max_pages: int = MAX_PAGES) -> Non
         log(f"Finished Page {page_num} in {elapsed:.1f}s.")
         page_num += 1
         pages_processed += 1
-
 
 if __name__ == "__main__":
     run_scraper()
