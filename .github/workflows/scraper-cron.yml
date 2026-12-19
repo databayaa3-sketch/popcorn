@@ -1,0 +1,46 @@
+name: Fashar Auto Scraper (Cron)
+
+on:
+  schedule:
+    # يشتغل 6 مرات يومياً (كل 4 ساعات بتوقيت UTC)
+    - cron: '0 */4 * * *'
+    # لو عاوزه 4 مرات يومياً (كل 6 ساعات) غيّر السطر اللي فوق إلى:
+    # - cron: '0 */6 * * *'
+    # لو عاوزه 8 مرات يومياً (كل 3 ساعات) غيّر السطر اللي فوق إلى:
+    # - cron: '0 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      start_page:
+        description: 'Start page number'
+        required: false
+        default: '1'
+      max_pages:
+        description: 'How many pages to scrape'
+        required: false
+        default: '2'
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install requests urllib3
+
+      - name: Run scraper
+        env:
+          SUPABASE_PROJECT_ID: ${{ secrets.SUPABASE_PROJECT_ID }}
+          SUPABASE_API_KEY: ${{ secrets.SUPABASE_API_KEY }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          START_PAGE: ${{ github.event.inputs.start_page || '1' }}
+          MAX_PAGES: ${{ github.event.inputs.max_pages || '2' }}
+          REQUEST_DELAY: '0.05'
+        run: python app.py
