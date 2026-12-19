@@ -17,7 +17,7 @@ on:
       max_pages:
         description: 'How many pages to scrape'
         required: false
-        default: '2'
+        default: '3'
 
 jobs:
   scrape:
@@ -43,4 +43,4 @@ jobs:
           START_PAGE: ${{ github.event.inputs.start_page || '1' }}
           MAX_PAGES: ${{ github.event.inputs.max_pages || '2' }}
           REQUEST_DELAY: '0.05'
-        run: python app.py
+        run: python scraper.py
